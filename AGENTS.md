@@ -53,7 +53,7 @@ npm run build          # production build
 | `src/lib/draft/` | Live draft engine (rule-based advisor, max bid, feed merge, sim) |
 | `supabase/migrations/` | Database migrations |
 | `FANTASY_FOOTBALL_MASTER.md` | League config, owners, scoring. Byte-identical synced copy of the file in `fantasy_auction_auctioneer` (canonical): never edit it here. |
-| `.claude/HANDOFF.md`, `.claude/reviews/`, `.claude/creative/jobs/<id>/` | Non-Claude handoff, saved reviews, media jobs; created on first use |
+| `.claude/HANDOFF.md`, `.claude/reviews/`, `.claude/creative/jobs/<id>/` | Gemini or bake-off handoff, saved reviews, media jobs; created on first use |
 
 ## Key design decisions (hard locks)
 
@@ -101,8 +101,9 @@ Highest first; a higher source wins on specific values:
   or security logic, or a change touching more than 5 files.
 - One fix = one commit; push right after the commit. Commit types: feat, fix, refactor, docs,
   chore, style, test.
-- Non-Claude agents work only in their own worktree on `<agent>/<task>`, never push to `master`,
-  and finish with the handoff in JOE_RULES section 9. Never two writers in one worktree.
+- Claude and Codex do card work through the session script (JOE_RULES section 4). Gemini (agy)
+  and bake-off contestants work only in their own worktree on `<agent>/<task>`, never push to
+  `master`, and finish with the handoff in JOE_RULES section 9. Never two writers in one worktree.
 
 ## Definition of done
 
