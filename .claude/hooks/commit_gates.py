@@ -5,6 +5,7 @@ person). Installed by `devflow add-gates`; settings live in .claude/gates.json.
 
   python .claude/hooks/commit_gates.py pre-commit          staged lines and files
   python .claude/hooks/commit_gates.py commit-msg <file>   the commit message
+  python .claude/hooks/commit_gates.py pre-push <remote>   refs on stdin, as git sends them
 
 pre-commit checks, in order (cheapest first, all failures reported together):
   1. No em-dash or en-dash in any added line (Joe's global rule).
@@ -15,12 +16,18 @@ pre-commit checks, in order (cheapest first, all failures reported together):
   Warning only (never blocks): a staged BUILD_PLAN.md over plan_warn_chars (30,000) or with a
   line over plan_warn_line (3,000) characters, since every session reads that file at boot.
 commit-msg checks: no em-dash or en-dash in the message.
+pre-push, the backstop for commits that skipped the hooks: only for a push to the default branch
+  (main, master, or the remote's HEAD). Blocks deleting it and any force push (the remote tip is
+  not an ancestor of what is being pushed). Then runs checks 1 to 4 on everything the push adds
+  since the remote tip, the dash check on those commits' messages, then push_tests (default:
+  fast_tests). Branch pushes (park, a worktree branch) pass untouched.
 
-Exit 1 blocks the commit. Standard library only.
+Exit 1 blocks the commit or push. Standard library only.
 """
 
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,9 +69,13 @@ def git(*args: str) -> str:
     return out.stdout.decode("utf-8", errors="replace")
 
 
-def staged_names(*args: str):
-    """Staged paths, NUL-separated so no name is ever quoted or split."""
-    return [p for p in git("diff", "--cached", "--name-only", "-z", *args).split("\0") if p]
+STAGED = ("--cached",)
+
+
+def staged_names(*args: str, spec=STAGED):
+    """Changed paths (staged by default, or a commit range), NUL-separated so no name is ever
+    quoted or split."""
+    return [p for p in git("diff", *spec, "--name-only", "-z", *args).split("\0") if p]
 
 
 def load_config(root: Path) -> dict:
@@ -80,9 +91,9 @@ def matches(path: str, patterns) -> bool:
     return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(name, p) for p in patterns)
 
 
-def added_lines():
-    """Yield (file, line number, text) for every line the commit adds."""
-    diff = git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR")
+def added_lines(spec=STAGED):
+    """Yield (file, line number, text) for every line the commit (or commit range) adds."""
+    diff = git("diff", *spec, "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR")
     current, lineno = None, 0
     for line in diff.splitlines():
         if line.startswith("+++ "):
@@ -123,7 +134,8 @@ def check_secrets(lines, staged, cfg):
     return errors
 
 
-def check_ban_scan(root: Path, staged, cfg):
+def check_ban_scan(root: Path, staged, cfg, rev=""):
+    # rev "" reads the staged copy (":path"); a commit sha reads that commit's copy.
     design = [p for p in staged
               if (p.startswith(DESIGN_TARGETS[0]) or p == DESIGN_TARGETS[1]) and p != BANNED_LIST]
     if not design:
@@ -140,7 +152,7 @@ def check_ban_scan(root: Path, staged, cfg):
         for path in design:
             staged_copy = Path(tmp) / path
             staged_copy.parent.mkdir(parents=True, exist_ok=True)
-            staged_copy.write_bytes(subprocess.run(["git", "show", f":{path}"], capture_output=True).stdout)
+            staged_copy.write_bytes(subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True).stdout)
             r = subprocess.run([sys.executable, str(scanner), "--path", str(staged_copy), *own_list],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
@@ -200,28 +212,36 @@ def plan_size_warnings(path: str, text: str, cfg):
     return warnings
 
 
-def check_plan_size(staged, cfg):
+def check_plan_size(staged, cfg, rev=""):
     warnings = []
     for path in staged:
         if path.rsplit("/", 1)[-1] == "BUILD_PLAN.md":
-            text = subprocess.run(["git", "show", f":{path}"], capture_output=True).stdout
+            text = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True).stdout
             warnings += plan_size_warnings(path, text.decode("utf-8", errors="replace"), cfg)
     return warnings
 
 
-def check_tests(root: Path, cfg):
-    cmd = (cfg.get("fast_tests") or "").strip()
+GIT_HOOK_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def check_tests(root: Path, cfg, key="fast_tests", clean_env=False):
+    cmd = (cfg.get(key) or "").strip()
     if not cmd:
         return []
+    env = None
+    if clean_env:
+        # Tests that run `git init` must not inherit the hook's repo settings and write into it.
+        env = {k: v for k, v in os.environ.items() if k not in GIT_HOOK_ENV}
     r = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env=env)
     if r.returncode != 0:
         tail = "\n    ".join((r.stdout + r.stderr).strip().splitlines()[-8:])
-        return [f"fast tests failed: `{cmd}` exited {r.returncode}\n    {tail}"]
+        return [f"{key.replace('_', ' ')} failed: `{cmd}` exited {r.returncode}\n    {tail}"]
     return []
 
 
-def report(title: str, errors, warnings=()) -> int:
+def report(title: str, errors, warnings=(), fix="Fix the lines above and commit again.") -> int:
     for w in warnings:
         print(f"devflow gates WARNING: {w}")
     if not errors:
@@ -229,8 +249,73 @@ def report(title: str, errors, warnings=()) -> int:
     print(f"devflow gates BLOCKED this {title}:")
     for e in errors:
         print(f"  - {e}")
-    print("Fix the lines above and commit again. (.claude/gates.json holds the settings.)")
+    print(f"{fix} (.claude/gates.json holds the settings.)")
     return 1
+
+
+ZERO_SHA = re.compile(r"^0+$")
+PUSH_FIX = ("Nothing was pushed. Fix it in a new commit (a dash in a commit message needs the commit "
+            "reworded), then push again. Never force-push the default branch.")
+
+
+def protected_refs(remote: str):
+    refs = {"refs/heads/main", "refs/heads/master"}
+    try:
+        head = git("symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD").strip()
+        if head.startswith(f"refs/remotes/{remote}/"):
+            refs.add("refs/heads/" + head[len(f"refs/remotes/{remote}/"):])
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    return refs
+
+
+def is_ancestor(old: str, new: str) -> bool:
+    return subprocess.run(["git", "merge-base", "--is-ancestor", old, new],
+                          capture_output=True).returncode == 0
+
+
+def pre_push(remote: str, ref_lines) -> int:
+    root = Path(git("rev-parse", "--show-toplevel").strip())
+    cfg = load_config(root)
+    protected = protected_refs(remote)
+    errors, warnings, ranges = [], [], []
+    for line in ref_lines:
+        parts = line.split()
+        if len(parts) != 4 or parts[2] not in protected:
+            continue
+        _local_ref, local_sha, remote_ref, remote_sha = parts
+        branch = remote_ref[len("refs/heads/"):]
+        if ZERO_SHA.match(local_sha):
+            errors.append(f"deleting {branch} on {remote}: the default branch is never deleted by a push")
+        elif ZERO_SHA.match(remote_sha):
+            warnings.append(f"{branch} is new on {remote}, so there is no remote tip to compare; "
+                            f"line checks skipped, tests still run")
+            ranges.append(None)
+        elif not is_ancestor(remote_sha, local_sha):
+            errors.append(f"force push to {branch}: {remote}/{branch} has commits this push would erase "
+                          f"(or that this clone has not fetched). Run `git pull --rebase {remote} {branch}`, "
+                          f"then push again")
+        else:
+            ranges.append((remote_sha, local_sha))
+    if not ranges and not errors:
+        return 0  # not a push to the default branch
+    for rng in (r for r in ranges if r):
+        spec = (f"{rng[0]}..{rng[1]}",)
+        lines = list(added_lines(spec))
+        changed = staged_names("--diff-filter=ACMR", spec=spec)
+        ban_errors, _ = check_ban_scan(root, changed, cfg, rev=rng[1])
+        warnings += check_plan_size(changed, cfg, rev=rng[1])
+        errors += (check_dashes(lines, cfg) + check_secrets(lines, changed, cfg) + ban_errors
+                   + check_custom_rules(lines, staged_names("--no-renames", spec=spec), cfg))
+        log = git("log", "--format=%h%x00%B%x01", f"{rng[0]}..{rng[1]}")
+        for entry in log.split("\x01"):
+            sha, _, body = entry.strip("\n").partition("\0")
+            for name in {n for l in body.splitlines() for n in dash_hits(l)}:
+                errors.append(f"{name} in the message of commit {sha}")
+    if not errors and ranges:
+        key = "push_tests" if "push_tests" in cfg else "fast_tests"
+        errors = check_tests(root, cfg, key=key, clean_env=True)
+    return report("push", errors, warnings, fix=PUSH_FIX)
 
 
 def pre_commit() -> int:
@@ -264,7 +349,9 @@ def main(argv) -> int:
         return pre_commit()
     if len(argv) >= 3 and argv[1] == "commit-msg":
         return commit_msg(argv[2])
-    print("usage: commit_gates.py pre-commit | commit-msg <file>")
+    if len(argv) >= 3 and argv[1] == "pre-push":
+        return pre_push(argv[2], sys.stdin.read().splitlines())
+    print("usage: commit_gates.py pre-commit | commit-msg <file> | pre-push <remote> [url]")
     return 2
 
 
