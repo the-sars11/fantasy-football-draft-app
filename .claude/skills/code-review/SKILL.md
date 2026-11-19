@@ -3,15 +3,15 @@ name: code-review
 description: Structured adversarial code review. Run before commits or at session start to review previous session's work.
 ---
 
-# /code-review — Adversarial Code Review
+# /code-review - Adversarial Code Review
 
 Run a structured, adversarial review of recent changes. Designed to catch bugs, security issues, and quality problems before they ship.
 
 ## When to Use
 
-- **Before committing** — review staged changes
-- **Start of new session** — review last session's commits (fresh eyes catch more)
-- **After completing a feature** — final quality check
+- **Before committing** - review staged changes
+- **Start of new session** - review last session's commits (fresh eyes catch more)
+- **After completing a feature** - final quality check
 
 ## Step 1: Get the Diff
 
@@ -81,10 +81,10 @@ Review the diff against EVERY category below. Skip categories that don't apply.
 
 ### F. Silent Failure Risks
 
-Code that fails without signaling failure is the hardest bug to find — nothing crashes, nothing logs, nothing alerts. Check every one of these:
+Code that fails without signaling failure is the hardest bug to find: nothing crashes, nothing logs, nothing alerts. Check every one of these:
 
 - [ ] No empty catch/except blocks (exceptions swallowed without logging or re-raising)
-- [ ] All async operations awaited — missing `await` means failure is invisible to the caller
+- [ ] All async operations awaited: missing `await` means failure is invisible to the caller
 - [ ] Fire-and-forget tasks have `.catch()` / `add_done_callback()` error handlers attached
 - [ ] Return values are checked when they carry success/failure info (not silently discarded)
 - [ ] `subprocess` / shell calls use `check=True` or explicitly handle non-zero exit codes
@@ -92,7 +92,7 @@ Code that fails without signaling failure is the hardest bug to find — nothing
 - [ ] API/HTTP responses checked for error payloads, not just status codes (200 with `{"error": ...}`)
 - [ ] Webhook/callback handlers return error status codes on processing failure (not always 200)
 - [ ] Required env vars fail loudly at startup (not silently default to `""` or `None`)
-- [ ] DB writes confirmed via commit/flush — no fire-and-forget DB mutations
+- [ ] DB writes confirmed via commit/flush, no fire-and-forget DB mutations
 - [ ] Background jobs / scheduled tasks have error reporting (not just silent exit)
 - [ ] Queue/message failures are dead-lettered or logged, not silently dropped
 
@@ -101,14 +101,14 @@ Code that fails without signaling failure is the hardest bug to find — nothing
 For each issue found:
 
 ```
-[SEVERITY] file_path:line — Description
+[SEVERITY] file_path:line - Description
   Fix: Concrete code change (not "consider improving")
 ```
 
 Severity levels:
-- **CRITICAL** — Will cause bugs, data loss, or security breach. Must fix.
-- **MAJOR** — Significant quality issue. Should fix before shipping.
-- **MINOR** — Improvement opportunity. Fix if time permits.
+- **CRITICAL** - Will cause bugs, data loss, or security breach. Must fix.
+- **MAJOR** - Significant quality issue. Should fix before shipping.
+- **MINOR** - Improvement opportunity. Fix if time permits.
 
 ## Step 4: Summary
 
