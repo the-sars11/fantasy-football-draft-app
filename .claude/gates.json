@@ -1,5 +1,6 @@
 {
   "ban_scan": "C:\\Users\\jrasa\\AI Projects\\dev-workflow-builder\\skills\\ui-ux-review\\graders\\ban_scan.py",
+  "ban_scan_added_lines_only": true,
   "fast_tests": "npm run test:run",
   "dash_exclude": [
     "*.lock",

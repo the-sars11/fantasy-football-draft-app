@@ -10,8 +10,10 @@ person). Installed by `devflow add-gates`; settings live in .claude/gates.json.
 pre-commit checks, in order (cheapest first, all failures reported together):
   1. No em-dash or en-dash in any added line (Joe's global rule).
   2. No secrets: key-shaped strings in added lines, or key files like .env being staged.
-  3. ban_scan.py on staged design files (.claude/ui-ux/, .claude/DESIGN.md).
-  4. The repo's own custom_rules (each: name, files, pattern, message), empty by default.
+  3. ban_scan.py on staged design files (ban_scan_paths; default .claude/ui-ux/, .claude/DESIGN.md).
+     With ban_scan_added_lines_only, only hits on lines the commit adds block, so old debt passes.
+  4. The repo's own custom_rules (each: name, files, pattern, message, optional exclude globs),
+     empty by default.
   5. The fast test command, when one is set.
   Warning only (never blocks): a staged BUILD_PLAN.md over plan_warn_chars (30,000) or with a
   line over plan_warn_line (3,000) characters, since every session reads that file at boot.
@@ -48,13 +50,17 @@ SECRET_PATTERNS = [
 ]
 SECRET_FILES = [".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519", "*.p12", "*.pfx"]
 SECRET_FILE_OK = [".env.example", ".env.sample", ".env.template"]
-DESIGN_TARGETS = (".claude/ui-ux/", ".claude/DESIGN.md")
+DESIGN_TARGETS = (".claude/ui-ux/", "DESIGN.md", "DESIGN_SYSTEM.md", "LOOK.md",
+                  ".claude/DESIGN.md", ".claude/DESIGN_SYSTEM.md", ".claude/LOOK.md",
+                  ".claude/UX_PERSONALITY_LOCK.md", "skills/ui-ux-review/graders/prompts/")
 BANNED_LIST = ".claude/ui-ux/BANNED_REFERENCES.txt"
 
 DEFAULTS = {
     "dash_exclude": ["*.lock", "package-lock.json", "*.min.js", "*.min.css"],
     "secret_exclude": [],
     "ban_scan": "",
+    "ban_scan_paths": [],
+    "ban_scan_added_lines_only": False,
     "fast_tests": "",
     "custom_rules": [],
     "plan_warn_chars": 30000,
@@ -134,10 +140,21 @@ def check_secrets(lines, staged, cfg):
     return errors
 
 
-def check_ban_scan(root: Path, staged, cfg, rev=""):
+def is_design_file(path: str, targets) -> bool:
+    """A target ending in "/" is a folder prefix; any other target is one exact file."""
+    if path == BANNED_LIST:
+        return False
+    return any(path.startswith(t) if t.endswith("/") else path == t for t in targets)
+
+
+def check_ban_scan(root: Path, staged, cfg, rev="", lines=()):
     # rev "" reads the staged copy (":path"); a commit sha reads that commit's copy.
-    design = [p for p in staged
-              if (p.startswith(DESIGN_TARGETS[0]) or p == DESIGN_TARGETS[1]) and p != BANNED_LIST]
+    targets = cfg.get("ban_scan_paths") or DESIGN_TARGETS
+    added_only = cfg.get("ban_scan_added_lines_only") is True
+    added = {}
+    for path, n, _text in lines:
+        added.setdefault(path, set()).add(n)
+    design = [p for p in staged if is_design_file(p, targets) and (not added_only or p in added)]
     if not design:
         return [], []
     scanner = Path(cfg["ban_scan"]) if cfg["ban_scan"] else None
@@ -153,6 +170,9 @@ def check_ban_scan(root: Path, staged, cfg, rev=""):
             staged_copy = Path(tmp) / path
             staged_copy.parent.mkdir(parents=True, exist_ok=True)
             staged_copy.write_bytes(subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True).stdout)
+            if added_only:
+                errors += ban_hits_on_added_lines(scanner, staged_copy, own_list, path, added[path])
+                continue
             r = subprocess.run([sys.executable, str(scanner), "--path", str(staged_copy), *own_list],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
@@ -161,11 +181,26 @@ def check_ban_scan(root: Path, staged, cfg, rev=""):
     return errors, []
 
 
+def ban_hits_on_added_lines(scanner: Path, copy: Path, own_list, path: str, added_nums):
+    """Scan the whole file (so a nearby justification line still counts) and block only the hits
+    that sit on a line this commit adds."""
+    r = subprocess.run([sys.executable, str(scanner), "--path", str(copy), "--json", *own_list],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        violations = json.loads(r.stdout)["violations"]
+    except (ValueError, KeyError, TypeError):
+        # Fail closed: the scanner ran but its result cannot be read.
+        return [f"ban_scan could not read its result for {path}: {(r.stderr or r.stdout).strip()[:200]}"]
+    return [f"ban_scan in {path}:{v.get('line')}: [{v.get('tier')}] {v.get('phrase')} "
+            f"(remove or rewrite it)" for v in violations if v.get("line") in added_nums]
+
+
 def check_custom_rules(lines, changed, cfg):
     """Each rule: a regex `pattern` searched in added lines of files matching `files` (a glob or
     a list of globs). A rule with `"any_change": true` needs no pattern and blocks any staged
     change to a matching file, deletions and renames included (a file that must not change).
-    Rules come from Joe-approved Lessons, so a hit shows the rule's own message.
+    Rules come from Joe-approved Lessons, so a hit shows the rule's own message. An optional
+    `exclude` (a glob or a list of globs) skips files the rule would otherwise cover.
     gates.json itself is never checked, since it holds the patterns."""
     errors, rules = [], []
     for rule in cfg.get("custom_rules") or []:
@@ -179,19 +214,24 @@ def check_custom_rules(lines, changed, cfg):
             pattern = None if any_change else re.compile(rule["pattern"])
             if not isinstance(rule["message"], str):
                 raise TypeError("message must be text")
-            rules.append((name, files, pattern, rule["message"]))
+            exclude = rule.get("exclude") or []
+            exclude = [exclude] if isinstance(exclude, str) else list(exclude)
+            if not all(isinstance(f, str) for f in exclude):
+                raise TypeError("exclude must be a glob or a list of globs")
+            rules.append((name, files, exclude, pattern, rule["message"]))
         except (KeyError, TypeError, re.error) as exc:
             # Fail closed: a rule that cannot run must not pass silently.
             errors.append(f"custom rule {name} is not valid ({exc}); fix it in {GATES_FILE}")
-    for name, files, pattern, message in rules:
+    for name, files, exclude, pattern, message in rules:
         if pattern is None:
-            errors += [f"rule {name} on {path}: {message}"
-                       for path in changed if path != GATES_FILE and matches(path, files)]
+            errors += [f"rule {name} on {path}: {message}" for path in changed
+                       if path != GATES_FILE and matches(path, files) and not matches(path, exclude)]
     for path, n, text in lines:
         if path == GATES_FILE:
             continue
-        for name, files, pattern, message in rules:
-            if pattern is not None and matches(path, files) and pattern.search(text):
+        for name, files, exclude, pattern, message in rules:
+            if (pattern is not None and matches(path, files) and not matches(path, exclude)
+                    and pattern.search(text)):
                 errors.append(f"rule {name} in {path}:{n}: {message}")
     return errors
 
@@ -288,9 +328,7 @@ def pre_push(remote: str, ref_lines) -> int:
         if ZERO_SHA.match(local_sha):
             errors.append(f"deleting {branch} on {remote}: the default branch is never deleted by a push")
         elif ZERO_SHA.match(remote_sha):
-            warnings.append(f"{branch} is new on {remote}, so there is no remote tip to compare; "
-                            f"line checks skipped, tests still run")
-            ranges.append(None)
+            ranges.append((None, local_sha))
         elif not is_ancestor(remote_sha, local_sha):
             errors.append(f"force push to {branch}: {remote}/{branch} has commits this push would erase "
                           f"(or that this clone has not fetched). Run `git pull --rebase {remote} {branch}`, "
@@ -299,19 +337,28 @@ def pre_push(remote: str, ref_lines) -> int:
             ranges.append((remote_sha, local_sha))
     if not ranges and not errors:
         return 0  # not a push to the default branch
-    for rng in (r for r in ranges if r):
-        spec = (f"{rng[0]}..{rng[1]}",)
-        lines = list(added_lines(spec))
-        changed = staged_names("--diff-filter=ACMR", spec=spec)
-        ban_errors, _ = check_ban_scan(root, changed, cfg, rev=rng[1])
-        warnings += check_plan_size(changed, cfg, rev=rng[1])
-        errors += (check_dashes(lines, cfg) + check_secrets(lines, changed, cfg) + ban_errors
-                   + check_custom_rules(lines, staged_names("--no-renames", spec=spec), cfg))
-        log = git("log", "--format=%h%x00%B%x01", f"{rng[0]}..{rng[1]}")
-        for entry in log.split("\x01"):
-            sha, _, body = entry.strip("\n").partition("\0")
+    # Check every introduced commit, including content removed by a later commit.
+    seen = set()
+    for old, new in ranges:
+        revs = f"{old}..{new}" if old else new
+        for sha in git("rev-list", "--reverse", revs).splitlines():
+            if sha in seen:
+                continue
+            seen.add(sha)
+            parents = git("show", "-s", "--format=%P", sha).split()
+            base = parents[0] if parents else subprocess.check_output(
+                ["git", "hash-object", "-t", "tree", "--stdin"], input=b"").decode().strip()
+            spec = (base, sha)
+            lines = list(added_lines(spec))
+            changed = staged_names("--diff-filter=ACMR", spec=spec)
+            ban_errors, _ = check_ban_scan(root, changed, cfg, rev=sha, lines=lines)
+            warnings += check_plan_size(changed, cfg, rev=sha)
+            problems = (check_dashes(lines, cfg) + check_secrets(lines, changed, cfg) + ban_errors
+                        + check_custom_rules(lines, staged_names("--no-renames", spec=spec), cfg))
+            errors.extend(f"{sha[:10]}: {problem}" for problem in problems)
+            body = git("show", "-s", "--format=%B", sha)
             for name in {n for l in body.splitlines() for n in dash_hits(l)}:
-                errors.append(f"{name} in the message of commit {sha}")
+                errors.append(f"{name} in the message of commit {sha[:10]}")
     if not errors and ranges:
         key = "push_tests" if "push_tests" in cfg else "fast_tests"
         errors = check_tests(root, cfg, key=key, clean_env=True)
@@ -325,7 +372,7 @@ def pre_commit() -> int:
     staged = staged_names("--diff-filter=ACMR")
     # Every staged path, deletions included; --no-renames lists a rename's old and new path.
     changed = staged_names("--no-renames")
-    ban_errors, warnings = check_ban_scan(root, staged, cfg)
+    ban_errors, warnings = check_ban_scan(root, staged, cfg, lines=lines)
     warnings = list(warnings) + check_plan_size(staged, cfg)
     errors = (check_dashes(lines, cfg) + check_secrets(lines, staged, cfg) + ban_errors
               + check_custom_rules(lines, changed, cfg))
